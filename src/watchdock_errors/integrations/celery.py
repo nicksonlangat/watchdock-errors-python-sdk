@@ -39,10 +39,11 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import requests
+
+from .celery_schedule import PeriodicTaskNames, periodic_schedules_by_task_name
 
 if TYPE_CHECKING:
     from celery import Celery
@@ -50,7 +51,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("watchdock_errors")
 
 
-def register(app: "Celery") -> None:
+def register(app: Celery) -> None:
     """Wire up the Watchdock Celery integration on the given Celery app."""
     try:
         from celery.signals import task_failure, task_prerun, task_retry, task_revoked, worker_ready
@@ -58,7 +59,7 @@ def register(app: "Celery") -> None:
         logger.warning("watchdock_errors: celery is not installed — Celery integration disabled")
         return
 
-    periodic_task_names = set(_periodic_schedules_by_task_name(app).keys())
+    periodic_task_names = PeriodicTaskNames(app)
 
     @worker_ready.connect(weak=False)
     def _on_worker_ready(sender=None, **kwargs) -> None:
@@ -124,15 +125,13 @@ def register(app: "Celery") -> None:
         )
 
 
-def _report_task_registry(app: "Celery") -> None:
+def _report_task_registry(app: Celery) -> None:
     config = _get_config_or_warn()
     if config is None:
         return
 
     tasks = _collect_tasks(app)
-    threading.Thread(
-        target=_send_registry, args=(config, tasks), daemon=True, name="watchdock-celery-registry"
-    ).start()
+    threading.Thread(target=_send_registry, args=(config, tasks), daemon=True, name="watchdock-celery-registry").start()
 
 
 def _report_execution(
@@ -186,18 +185,8 @@ def _get_config_or_warn():
     return config
 
 
-def _periodic_schedules_by_task_name(app: "Celery") -> dict:
-    beat_schedule = app.conf.beat_schedule or {}
-    schedules_by_task_name = {}
-    for entry in beat_schedule.values():
-        task_name = entry.get("task") if isinstance(entry, dict) else getattr(entry, "task", None)
-        if task_name:
-            schedules_by_task_name[task_name] = _serialize_schedule(entry)
-    return schedules_by_task_name
-
-
-def _collect_tasks(app: "Celery") -> list[dict]:
-    schedules_by_task_name = _periodic_schedules_by_task_name(app)
+def _collect_tasks(app: Celery) -> list[dict]:
+    schedules_by_task_name = periodic_schedules_by_task_name(app)
 
     tasks = []
     for name, task in app.tasks.items():
@@ -214,32 +203,6 @@ def _collect_tasks(app: "Celery") -> list[dict]:
             }
         )
     return tasks
-
-
-def _serialize_schedule(entry) -> dict | None:
-    schedule = entry.get("schedule") if isinstance(entry, dict) else getattr(entry, "schedule", None)
-    if schedule is None:
-        return None
-
-    if hasattr(schedule, "_orig_minute"):  # celery.schedules.crontab
-        return {
-            "type": "crontab",
-            "minute": schedule._orig_minute,
-            "hour": schedule._orig_hour,
-            "day_of_week": schedule._orig_day_of_week,
-            "day_of_month": schedule._orig_day_of_month,
-            "month_of_year": schedule._orig_month_of_year,
-        }
-
-    # timedelta.seconds is only the seconds component (a 1-day timedelta has 0), so use the total.
-    if isinstance(schedule, timedelta):
-        seconds = schedule.total_seconds()
-    else:
-        seconds = getattr(schedule, "seconds", schedule)  # celery.schedules.schedule or plain number
-    try:
-        return {"type": "interval", "every_seconds": float(seconds)}
-    except (TypeError, ValueError):
-        return {"type": "unknown"}
 
 
 def _send_registry(config, tasks: list[dict]) -> None:
@@ -275,7 +238,10 @@ def _post(config, path: str, payload: dict, noun: str, count: int) -> None:
             logger.info("watchdock_errors: reported %d celery %s(s) to %s", count, noun, path)
         else:
             logger.warning(
-                "watchdock_errors: celery %s rejected — status=%s body=%s", noun, response.status_code, response.text[:500]
+                "watchdock_errors: celery %s rejected — status=%s body=%s",
+                noun,
+                response.status_code,
+                response.text[:500],
             )
     except requests.exceptions.ConnectionError as e:
         logger.error("watchdock_errors: connection failed reporting celery %s — %s", noun, e)
