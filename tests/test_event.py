@@ -1,4 +1,5 @@
 import pytest
+
 from watchdock_errors.config import SDKConfig
 from watchdock_errors.event import build_event
 
