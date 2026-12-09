@@ -5,7 +5,6 @@ import platform
 import socket
 import traceback
 
-
 #: Number of source lines captured on each side of the failing line. Matches the
 #: window the backend uses when it falls back to enriching frames itself, so a
 #: frame looks the same whether the context came from here or from the server.

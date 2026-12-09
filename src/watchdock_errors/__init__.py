@@ -16,8 +16,8 @@ Quickstart:
 
 from __future__ import annotations
 
-import sys
 import logging
+import sys
 from typing import TYPE_CHECKING
 
 from . import fork_safety
@@ -28,13 +28,13 @@ except ImportError:
     __version__ = "0.0.0"
 
 if TYPE_CHECKING:
-    from .config import SDKConfig
     from .client import WatchdockClient
+    from .config import SDKConfig
 
 __all__ = ["init", "capture_exception", "capture_message", "flush", "close", "get_config", "__version__"]
 
-_client: "WatchdockClient | None" = None
-_config: "SDKConfig | None" = None
+_client: WatchdockClient | None = None
+_config: SDKConfig | None = None
 
 logger = logging.getLogger("watchdock_errors")
 
@@ -59,8 +59,8 @@ def init(
     """
     global _client, _config
 
-    from .config import SDKConfig
     from .client import WatchdockClient
+    from .config import SDKConfig
 
     _config = SDKConfig(
         api_key=api_key,
@@ -145,7 +145,7 @@ def capture_message(
         _client.capture(event)
 
 
-def get_config() -> "SDKConfig | None":
+def get_config() -> SDKConfig | None:
     """Return the active SDKConfig, or None if init() has not been called.
 
     Intended for integrations (e.g. celery.py) that need direct access to
@@ -169,14 +169,14 @@ def close() -> None:
     _config = None
 
 
-def _send_init_ping(config: "SDKConfig") -> None:
+def _send_init_ping(config: SDKConfig) -> None:
     """Fire-and-forget POST to register SDK initialisation with the platform."""
     import threading
 
     threading.Thread(target=_post_init_ping, args=(config,), daemon=True, name="watchdock-init-ping").start()
 
 
-def _post_init_ping(config: "SDKConfig") -> None:  # noqa: UP037 -- matches the module's quoted annotations
+def _post_init_ping(config: SDKConfig) -> None:
     import time
 
     import requests

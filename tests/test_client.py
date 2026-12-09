@@ -1,4 +1,3 @@
-import time
 
 import pytest
 import responses as rsps_lib

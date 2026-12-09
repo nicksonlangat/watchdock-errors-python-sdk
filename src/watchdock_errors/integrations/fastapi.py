@@ -22,10 +22,10 @@ if TYPE_CHECKING:
 class WatchdockASGIMiddleware:
     """ASGI middleware that captures unhandled exceptions."""
 
-    def __init__(self, app: "ASGIApp") -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
@@ -67,7 +67,7 @@ def _build_url(scope: dict) -> str:
     return f"{scheme}://{host}{path}{'?' + query if query else ''}"
 
 
-def setup_watchdock(app: "FastAPI") -> None:
+def setup_watchdock(app: FastAPI) -> None:
     """
     Install the Watchdock ASGI error-capture middleware on a FastAPI app.
 
