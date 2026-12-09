@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from .fork_safety import in_flight_requests
+
 if TYPE_CHECKING:
     from .config import SDKConfig
 
@@ -23,10 +25,20 @@ class WatchdockClient:
 
     def __init__(self, config: SDKConfig) -> None:
         self._config = config
+        self._start_transport()
+
+    def _start_transport(self) -> None:
         self._queue: queue.Queue[dict | None] = queue.Queue(maxsize=100)
         self._thread = threading.Thread(target=self._worker, daemon=True, name="watchdock-errors")
         self._thread.start()
         logger.debug("watchdock_errors: background transport thread started")
+
+    def restart_after_fork(self) -> None:
+        """Threads don't survive fork: give the child its own queue and transport thread.
+
+        Events still queued in the parent are sent by the parent, so the child starts empty.
+        """
+        self._start_transport()
 
     def capture(self, event: dict) -> None:
         """Enqueue an event for asynchronous delivery. Never blocks or raises."""
@@ -63,16 +75,17 @@ class WatchdockClient:
         exc_type = event.get("exception", {}).get("type", "event")
         logger.info("watchdock_errors: sending %s to %s", exc_type, self._config.ingest_url)
         try:
-            response = requests.post(
-                self._config.ingest_url,
-                json=event,
-                headers={
-                    "Authorization": f"Bearer {self._config.api_key}",
-                    "Content-Type": "application/json",
-                    "User-Agent": f"watchdock-errors/{self._config.sdk_version}",
-                },
-                timeout=self._config.timeout,
-            )
+            with in_flight_requests.track():
+                response = requests.post(
+                    self._config.ingest_url,
+                    json=event,
+                    headers={
+                        "Authorization": f"Bearer {self._config.api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": f"watchdock-errors/{self._config.sdk_version}",
+                    },
+                    timeout=self._config.timeout,
+                )
             if response.status_code in (200, 201, 202):
                 logger.info("watchdock_errors: event accepted (%s)", response.status_code)
             else:

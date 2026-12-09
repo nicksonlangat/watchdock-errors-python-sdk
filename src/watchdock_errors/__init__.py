@@ -20,6 +20,8 @@ import sys
 import logging
 from typing import TYPE_CHECKING
 
+from . import fork_safety
+
 try:
     from ._version import version as __version__
 except ImportError:
@@ -35,6 +37,9 @@ _client: "WatchdockClient | None" = None
 _config: "SDKConfig | None" = None
 
 logger = logging.getLogger("watchdock_errors")
+
+# Gives the app a moment to finish starting before the first network call.
+INIT_PING_DELAY_SECONDS = 5
 
 
 def init(
@@ -68,6 +73,7 @@ def init(
         timeout=timeout,
     )
     _client = WatchdockClient(_config)
+    fork_safety.register_fork_hooks(restart_in_child=_restart_transport_in_child)
     logger.info(
         "watchdock_errors: initialised — endpoint=%s environment=%s release=%s",
         _config.ingest_url,
@@ -166,12 +172,18 @@ def close() -> None:
 def _send_init_ping(config: "SDKConfig") -> None:
     """Fire-and-forget POST to register SDK initialisation with the platform."""
     import threading
+
+    threading.Thread(target=_post_init_ping, args=(config,), daemon=True, name="watchdock-init-ping").start()
+
+
+def _post_init_ping(config: "SDKConfig") -> None:  # noqa: UP037 -- matches the module's quoted annotations
+    import time
+
     import requests
 
-    def _ping() -> None:
-        import time
-        time.sleep(5)  # Wait for the server to be ready before pinging
-        try:
+    time.sleep(INIT_PING_DELAY_SECONDS)
+    try:
+        with fork_safety.in_flight_requests.track():
             requests.post(
                 f"{config.endpoint.rstrip('/')}/api/v1/errors/sdk-init/",
                 json={"sdk_version": config.sdk_version, "environment": config.environment},
@@ -181,7 +193,10 @@ def _send_init_ping(config: "SDKConfig") -> None:
                 },
                 timeout=3.0,
             )
-        except Exception:
-            pass  # Never block or raise on init ping failure
+    except requests.exceptions.RequestException as error:
+        logger.warning("watchdock_errors: init ping failed: %s", error)
 
-    threading.Thread(target=_ping, daemon=True, name="watchdock-init-ping").start()
+
+def _restart_transport_in_child() -> None:
+    if _client is not None:
+        _client.restart_after_fork()

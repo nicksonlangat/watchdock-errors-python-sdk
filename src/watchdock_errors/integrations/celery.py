@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from ..fork_safety import in_flight_requests
 from .celery_schedule import PeriodicTaskNames, periodic_schedules_by_task_name
 
 if TYPE_CHECKING:
@@ -224,16 +225,17 @@ def _send_heartbeat(config, task_name: str) -> None:
 def _post(config, path: str, payload: dict, noun: str, count: int) -> None:
     url = f"{config.endpoint.rstrip('/')}{path}"
     try:
-        response = requests.post(
-            url,
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {config.api_key}",
-                "Content-Type": "application/json",
-                "User-Agent": f"watchdock-errors/{config.sdk_version}",
-            },
-            timeout=config.timeout * 3,
-        )
+        with in_flight_requests.track():
+            response = requests.post(
+                url,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {config.api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": f"watchdock-errors/{config.sdk_version}",
+                },
+                timeout=config.timeout * 3,
+            )
         if response.status_code in (200, 201, 202):
             logger.info("watchdock_errors: reported %d celery %s(s) to %s", count, noun, path)
         else:
