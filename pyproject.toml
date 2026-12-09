@@ -28,6 +28,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools_scm]
+version_file = "src/watchdock_errors/_version.py"
 
 [tool.ruff]
 line-length = 120
