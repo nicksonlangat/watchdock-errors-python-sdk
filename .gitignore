@@ -31,3 +31,6 @@ htmlcov/
 
 # ruff
 .ruff_cache/
+
+# Written by setuptools-scm at build time
+src/watchdock_errors/_version.py

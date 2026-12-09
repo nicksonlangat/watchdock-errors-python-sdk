@@ -38,6 +38,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Python
         uses: actions/setup-python@v5
@@ -53,4 +55,4 @@ jobs:
       - name: Check package
         run: |
           python -m pip install dist/*.whl --target /tmp/check-install
-          python -c "import watchdock_errors; print(watchdock_errors.__version__)"
+          PYTHONPATH=/tmp/check-install python -c "import watchdock_errors; print(watchdock_errors.__version__)"
