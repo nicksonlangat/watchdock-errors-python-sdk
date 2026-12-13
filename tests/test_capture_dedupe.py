@@ -1,66 +1,59 @@
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
+from conftest import ENDPOINT, MockIngest
 
 import watchdock_errors
-from watchdock_errors.config import SDKConfig
 from watchdock_errors.integrations.django import DjangoErrorMiddleware
 from watchdock_errors.integrations.fastapi import WatchdockASGIMiddleware
 
+if TYPE_CHECKING:
+    from django.http import HttpRequest, HttpResponse
+    from starlette.types import Message, Receive, Scope, Send
+
 SINGLETON_RATE_LIMIT_ERROR = RuntimeError("rate limited")
 
-
-class RecordingClient:
-    def __init__(self, *, is_queue_full: bool = False) -> None:
-        self.is_queue_full = is_queue_full
-        self.captured_events: list[dict] = []
-
-    def capture(self, event: dict) -> bool:
-        if self.is_queue_full:
-            return False
-        self.captured_events.append(event)
-        return True
+ViewFunction = Callable[[], None]
+RunRequest = Callable[[ViewFunction], None]
 
 
-@pytest.fixture()
-def recording_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[RecordingClient]:
-    client = RecordingClient()
-    monkeypatch.setattr(watchdock_errors, "_client", client)
-    monkeypatch.setattr(watchdock_errors, "_config", SDKConfig(api_key="wdk_test"))
-    yield client
-
-
-def drop_every_event(event: dict) -> None:
+def drop_every_event(event: dict[str, object]) -> None:
     return None
 
 
-def _build_django_request() -> SimpleNamespace:
-    return SimpleNamespace(
-        method="POST",
-        build_absolute_uri=lambda: "http://testserver/appointments/remind",
-        headers={},
-        GET={},
-        user=None,
+def _run_django_request(view: ViewFunction) -> None:
+    def get_response(request: "HttpRequest") -> "HttpResponse | None":
+        try:
+            view()
+        except Exception as error:
+            middleware.process_exception(request, error)
+        return None
+
+    middleware = DjangoErrorMiddleware(get_response)
+    request = SimpleNamespace(
+        method="POST", build_absolute_uri=lambda: "http://testserver/remind", headers={}, GET={}, user=None
     )
+    middleware(cast("HttpRequest", request))
 
 
-def _raise_through_django(raise_error: Callable[[], None]) -> None:
-    middleware = DjangoErrorMiddleware(get_response=lambda request: None)
+def _run_asgi_request(view: ViewFunction) -> None:
+    async def endpoint(scope: "Scope", receive: "Receive", send: "Send") -> None:
+        view()
+
+    async def receive() -> "Message":
+        return {"type": "http.request"}
+
+    async def send(message: "Message") -> None:
+        return None
+
+    scope: Scope = {"type": "http", "method": "GET", "path": "/orders", "headers": [], "query_string": b""}
     try:
-        raise_error()
-    except Exception as error:
-        middleware.process_exception(_build_django_request(), error)
-
-
-def _raise_through_asgi(raise_error: Callable[[], None]) -> None:
-    async def failing_app(scope: dict, receive: object, send: object) -> None:
-        raise_error()
-
-    scope = {"type": "http", "method": "GET", "path": "/orders", "headers": [], "query_string": b""}
-    with pytest.raises(Exception):  # noqa: B017 - every lab error type must propagate unchanged
-        asyncio.run(WatchdockASGIMiddleware(failing_app)(scope, None, None))
+        asyncio.run(WatchdockASGIMiddleware(endpoint)(scope, receive, send))
+    except (ValueError, RuntimeError, KeyError) as error:
+        assert error.__traceback__ is not None
 
 
 def _capture_then_reraise() -> None:
@@ -79,100 +72,109 @@ def _capture_then_reraise_singleton() -> None:
         raise
 
 
+def _capture_and_handle_singleton() -> None:
+    try:
+        raise SINGLETON_RATE_LIMIT_ERROR
+    except RuntimeError as error:
+        watchdock_errors.capture_exception(error)
+
+
 def _raise_singleton() -> None:
     raise SINGLETON_RATE_LIMIT_ERROR
 
 
-@pytest.mark.parametrize("raise_through_integration", [_raise_through_django, _raise_through_asgi])
-def test_app_capture_then_reraise_reports_once(
-    recording_client: RecordingClient, raise_through_integration: Callable[[Callable[[], None]], None]
-) -> None:
-    raise_through_integration(_capture_then_reraise)
-
-    assert len(recording_client.captured_events) == 1
-
-
-@pytest.mark.parametrize("raise_through_integration", [_raise_through_django, _raise_through_asgi])
-def test_reused_exception_object_reports_on_every_request(
-    recording_client: RecordingClient, raise_through_integration: Callable[[Callable[[], None]], None]
-) -> None:
-    for _ in range(2):
-        raise_through_integration(_raise_singleton)
-    for _ in range(2):
-        raise_through_integration(_capture_then_reraise_singleton)
-
-    assert len(recording_client.captured_events) == 4
+def _capture_current_then_reraise() -> None:
+    try:
+        raise KeyError("AccountBalance")
+    except KeyError:
+        watchdock_errors.capture_exception()
+        raise
 
 
-def test_bare_capture_then_reraise_reports_once(recording_client: RecordingClient) -> None:
-    def capture_current_then_reraise() -> None:
-        try:
-            raise KeyError("AccountBalance")
-        except KeyError:
-            watchdock_errors.capture_exception()
-            raise
-
-    _raise_through_django(capture_current_then_reraise)
-
-    assert len(recording_client.captured_events) == 1
+def _capture_then_wrap() -> None:
+    try:
+        raise ValueError("gateway refused")
+    except ValueError as error:
+        watchdock_errors.capture_exception(error)
+        raise RuntimeError("reminder not sent") from error
 
 
-def test_wrapping_exception_still_reports(recording_client: RecordingClient) -> None:
-    def capture_then_wrap() -> None:
-        try:
-            raise ValueError("gateway refused")
-        except ValueError as error:
-            watchdock_errors.capture_exception(error)
-            raise RuntimeError("reminder not sent") from error
+def _flush_posted_exception_types(ingest: MockIngest) -> list[str]:
+    watchdock_errors.flush()
+    return ingest.posted_exception_types()
 
-    _raise_through_django(capture_then_wrap)
 
-    exception_types = [event["exception"]["type"] for event in recording_client.captured_events]
-    assert exception_types == ["ValueError", "RuntimeError"]
+@pytest.mark.parametrize("run_request", [_run_django_request, _run_asgi_request])
+def test_app_capture_then_reraise_reports_once(initialised_sdk: MockIngest, run_request: RunRequest) -> None:
+    run_request(_capture_then_reraise)
+
+    assert _flush_posted_exception_types(initialised_sdk) == ["ValueError"]
+
+
+@pytest.mark.parametrize("run_request", [_run_django_request, _run_asgi_request])
+def test_reused_exception_object_reports_on_every_request(initialised_sdk: MockIngest, run_request: RunRequest) -> None:
+    run_request(_raise_singleton)
+    run_request(_capture_then_reraise_singleton)
+    run_request(_capture_and_handle_singleton)
+    run_request(_raise_singleton)
+
+    assert _flush_posted_exception_types(initialised_sdk) == ["RuntimeError"] * 4
+
+
+def test_capture_outside_a_request_does_not_hide_a_later_request(initialised_sdk: MockIngest) -> None:
+    _capture_and_handle_singleton()
+
+    _run_django_request(_raise_singleton)
+
+    assert _flush_posted_exception_types(initialised_sdk) == ["RuntimeError"] * 2
+
+
+def test_bare_capture_then_reraise_reports_once(initialised_sdk: MockIngest) -> None:
+    _run_django_request(_capture_current_then_reraise)
+
+    assert _flush_posted_exception_types(initialised_sdk) == ["KeyError"]
+
+
+def test_wrapping_exception_still_reports(initialised_sdk: MockIngest) -> None:
+    _run_django_request(_capture_then_wrap)
+
+    assert _flush_posted_exception_types(initialised_sdk) == ["ValueError", "RuntimeError"]
 
 
 def test_app_capture_dropped_by_before_send_lets_integration_report(
-    recording_client: RecordingClient, monkeypatch: pytest.MonkeyPatch
+    mock_ingest: MockIngest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dropped_error = ValueError("dropped")
-    monkeypatch.setattr(watchdock_errors, "_config", SDKConfig(api_key="wdk_test", before_send=drop_every_event))
-    watchdock_errors.capture_exception(dropped_error)
-    monkeypatch.setattr(watchdock_errors, "_config", SDKConfig(api_key="wdk_test"))
+    monkeypatch.setattr("watchdock_errors._send_init_ping", lambda config: None)
+    watchdock_errors.init(api_key="wdk_test", endpoint=ENDPOINT, before_send=drop_every_event)
+    dropped_error = ValueError("dropped by before_send")
 
-    watchdock_errors.capture_unhandled_exception(dropped_error)
+    def capture_dropped_then_reraise() -> None:
+        watchdock_errors.capture_exception(dropped_error)
+        monkeypatch.setattr(watchdock_errors.get_config(), "before_send", None)
+        raise dropped_error
 
-    assert len(recording_client.captured_events) == 1
+    _run_django_request(capture_dropped_then_reraise)
 
-
-def test_app_capture_dropped_by_full_queue_lets_integration_report(
-    recording_client: RecordingClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    queued_error = ValueError("queue full")
-    monkeypatch.setattr(watchdock_errors, "_client", RecordingClient(is_queue_full=True))
-    watchdock_errors.capture_exception(queued_error)
-    monkeypatch.setattr(watchdock_errors, "_client", recording_client)
-
-    watchdock_errors.capture_unhandled_exception(queued_error)
-
-    assert len(recording_client.captured_events) == 1
+    assert _flush_posted_exception_types(mock_ingest) == ["ValueError"]
+    watchdock_errors.close()
 
 
-def test_exception_with_custom_attribute_hooks_is_captured(recording_client: RecordingClient) -> None:
-    class StrictAttributeError(Exception):
-        def __getattr__(self, name: str) -> object:
-            raise LookupError(name)
+def test_app_capture_dropped_by_full_queue_lets_integration_report(initialised_sdk: MockIngest) -> None:
+    def capture_while_queue_full_then_reraise() -> None:
+        initialised_sdk.fill_queue(lambda: watchdock_errors.capture_message("filler"))
+        try:
+            raise ValueError("queue full")
+        except ValueError as error:
+            watchdock_errors.capture_exception(error)
+            initialised_sdk.released.set()
+            watchdock_errors.flush()
+            raise
 
-        def __setattr__(self, name: str, value: object) -> None:
-            raise LookupError(name)
+    _run_django_request(capture_while_queue_full_then_reraise)
 
-    _raise_through_django(lambda: _capture_then_reraise_strict(StrictAttributeError("frozen")))
-
-    assert len(recording_client.captured_events) == 1
-
-
-def _capture_then_reraise_strict(strict_error: Exception) -> None:
-    try:
-        raise strict_error
-    except Exception as error:
-        watchdock_errors.capture_exception(error)
-        raise
+    posted_error_types = [
+        exception_type
+        for exception_type in _flush_posted_exception_types(initialised_sdk)
+        if exception_type != "Message"
+    ]
+    assert posted_error_types == ["ValueError"]

@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("watchdock_errors")
 
+EVENT_QUEUE_MAX_SIZE = 100
+
 
 class WatchdockClient:
     """
@@ -28,7 +30,7 @@ class WatchdockClient:
         self._start_transport()
 
     def _start_transport(self) -> None:
-        self._queue: queue.Queue[dict | None] = queue.Queue(maxsize=100)
+        self._queue: queue.Queue[dict | None] = queue.Queue(maxsize=EVENT_QUEUE_MAX_SIZE)
         self._thread = threading.Thread(target=self._worker, daemon=True, name="watchdock-errors")
         self._thread.start()
         logger.debug("watchdock_errors: background transport thread started")
@@ -40,7 +42,7 @@ class WatchdockClient:
         """
         self._start_transport()
 
-    def capture(self, event: dict) -> bool:
+    def capture(self, event: dict[str, object]) -> bool:
         """Enqueue an event for asynchronous delivery. Never blocks or raises; False when dropped."""
         try:
             self._queue.put_nowait(event)

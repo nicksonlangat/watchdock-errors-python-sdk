@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs
 
 import watchdock_errors
+from watchdock_errors.capture_scope import request_capture_scope
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -30,11 +31,12 @@ class WatchdockASGIMiddleware:
             await self.app(scope, receive, send)
             return
 
-        try:
-            await self.app(scope, receive, send)
-        except Exception as exc:
-            watchdock_errors.capture_unhandled_exception(exc, request_context=_build_request_context(scope))
-            raise
+        with request_capture_scope():
+            try:
+                await self.app(scope, receive, send)
+            except Exception as error:
+                watchdock_errors.capture_unhandled_exception(error, request_context=_build_request_context(scope))
+                raise
 
 
 def _build_request_context(scope: dict) -> dict:

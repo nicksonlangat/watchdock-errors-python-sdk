@@ -21,6 +21,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from . import fork_safety
+from .capture_scope import is_captured_in_request, record_app_capture
 
 try:
     from ._version import version as __version__
@@ -31,7 +32,16 @@ if TYPE_CHECKING:
     from .client import WatchdockClient
     from .config import SDKConfig
 
-__all__ = ["init", "capture_exception", "capture_message", "flush", "close", "get_config", "__version__"]
+__all__ = [
+    "init",
+    "capture_exception",
+    "capture_unhandled_exception",
+    "capture_message",
+    "flush",
+    "close",
+    "get_config",
+    "__version__",
+]
 
 _client: WatchdockClient | None = None
 _config: SDKConfig | None = None
@@ -40,8 +50,6 @@ logger = logging.getLogger("watchdock_errors")
 
 # Gives the app a moment to finish starting before the first network call.
 INIT_PING_DELAY_SECONDS = 5
-
-_CAPTURED_MARKER_ATTRIBUTE = "_watchdock_captured"
 
 
 def init(
@@ -114,9 +122,9 @@ def capture_exception(
     if exc is None:
         return
 
-    # Marked so the Django/FastAPI integration skips it if the app re-raises it.
+    # Recorded so the Django/FastAPI integration skips it if the app re-raises it.
     if _send_exception(exc, request_context=request_context, trace_id=trace_id):
-        _mark_captured(exc)
+        record_app_capture(exc)
 
 
 def capture_message(
@@ -167,23 +175,25 @@ def close() -> None:
     _config = None
 
 
-def capture_unhandled_exception(exception: BaseException, *, request_context: dict | None = None) -> None:
-    """Report an exception that reached a framework integration, unless app code already captured it.
+def capture_unhandled_exception(exception: BaseException, *, request_context: dict[str, object] | None = None) -> None:
+    """Report an exception that reached a framework integration, unless app code captured it in this request.
 
-    For integrations only. The marker is consumed here and never set, so an exception object
-    raised again later (a module-level singleton, a shared future) still reports next time.
+    For integrations, called inside ``request_capture_scope``. The record ends with the request,
+    so an exception object raised again later (a module-level singleton, a shared future) still reports.
     """
     if _client is None or _config is None:
         return
 
-    if _consume_captured_marker(exception):
+    if is_captured_in_request(exception):
         logger.debug("watchdock_errors: skipping %s, already captured by app code", type(exception).__name__)
         return
 
     _send_exception(exception, request_context=request_context, trace_id=None)
 
 
-def _send_exception(exception: BaseException, *, request_context: dict | None, trace_id: str | None) -> bool:
+def _send_exception(
+    exception: BaseException, *, request_context: dict[str, object] | None, trace_id: str | None
+) -> bool:
     if _client is None or _config is None:
         return False
 
@@ -196,16 +206,6 @@ def _send_exception(exception: BaseException, *, request_context: dict | None, t
 
     logger.info("watchdock_errors: capturing exception — %s: %s", type(exception).__name__, exception)
     return _client.capture(event)
-
-
-# Read and written through __dict__ so an exception class with a custom __getattr__ or
-# __setattr__ cannot make capture raise into the app's except block.
-def _mark_captured(exception: BaseException) -> None:
-    exception.__dict__[_CAPTURED_MARKER_ATTRIBUTE] = True
-
-
-def _consume_captured_marker(exception: BaseException) -> bool:
-    return exception.__dict__.pop(_CAPTURED_MARKER_ATTRIBUTE, False) is True
 
 
 def _send_init_ping(config: SDKConfig) -> None:
