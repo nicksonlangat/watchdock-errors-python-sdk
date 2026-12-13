@@ -21,6 +21,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from . import fork_safety
+from .capture_scope import is_captured_in_request, record_app_capture
 
 try:
     from ._version import version as __version__
@@ -31,7 +32,16 @@ if TYPE_CHECKING:
     from .client import WatchdockClient
     from .config import SDKConfig
 
-__all__ = ["init", "capture_exception", "capture_message", "flush", "close", "get_config", "__version__"]
+__all__ = [
+    "init",
+    "capture_exception",
+    "capture_unhandled_exception",
+    "capture_message",
+    "flush",
+    "close",
+    "get_config",
+    "__version__",
+]
 
 _client: WatchdockClient | None = None
 _config: SDKConfig | None = None
@@ -98,6 +108,9 @@ def capture_exception(
     ``trace_id`` correlates this event with the originating nginx request
     (e.g. ``X-Request-Id``) and takes priority over any value auto-extracted
     from ``request_context``'s headers if both are present.
+
+    Capturing and then re-raising is reported once: the Django and FastAPI
+    integrations skip an exception that app code already captured.
     """
     if _client is None or _config is None:
         return
@@ -109,14 +122,9 @@ def capture_exception(
     if exc is None:
         return
 
-    from .event import build_event
-
-    event = build_event(exc, _config, request_context=request_context, trace_id=trace_id)
-    if event is not None:
-        logger.info("watchdock_errors: capturing exception — %s: %s", type(exc).__name__, exc)
-        _client.capture(event)
-    else:
-        logger.debug("watchdock_errors: event dropped by before_send hook")
+    # Recorded so the Django/FastAPI integration skips it if the app re-raises it.
+    if _send_exception(exc, request_context=request_context, trace_id=trace_id):
+        record_app_capture(exc)
 
 
 def capture_message(
@@ -137,9 +145,7 @@ def capture_message(
 
     from .event import build_event
 
-    event = build_event(
-        None, _config, message=message, level=level, request_context=request_context, trace_id=trace_id
-    )
+    event = build_event(None, _config, message=message, level=level, request_context=request_context, trace_id=trace_id)
     if event is not None:
         logger.info("watchdock_errors: capturing message — %s", message)
         _client.capture(event)
@@ -167,6 +173,39 @@ def close() -> None:
         _client.close()
     _client = None
     _config = None
+
+
+def capture_unhandled_exception(exception: BaseException, *, request_context: dict[str, object] | None = None) -> None:
+    """Report an exception that reached a framework integration, unless app code captured it in this request.
+
+    For integrations, called inside ``request_capture_scope``. The record ends with the request,
+    so an exception object raised again later (a module-level singleton, a shared future) still reports.
+    """
+    if _client is None or _config is None:
+        return
+
+    if is_captured_in_request(exception):
+        logger.debug("watchdock_errors: skipping %s, already captured by app code", type(exception).__name__)
+        return
+
+    _send_exception(exception, request_context=request_context, trace_id=None)
+
+
+def _send_exception(
+    exception: BaseException, *, request_context: dict[str, object] | None, trace_id: str | None
+) -> bool:
+    if _client is None or _config is None:
+        return False
+
+    from .event import build_event
+
+    event = build_event(exception, _config, request_context=request_context, trace_id=trace_id)
+    if event is None:
+        logger.debug("watchdock_errors: event dropped by before_send hook")
+        return False
+
+    logger.info("watchdock_errors: capturing exception — %s: %s", type(exception).__name__, exception)
+    return _client.capture(event)
 
 
 def _send_init_ping(config: SDKConfig) -> None:

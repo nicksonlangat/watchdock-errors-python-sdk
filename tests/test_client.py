@@ -1,6 +1,6 @@
-
 import pytest
 import responses as rsps_lib
+from conftest import MockIngest
 
 from watchdock_errors.client import WatchdockClient
 from watchdock_errors.config import SDKConfig
@@ -35,10 +35,14 @@ def test_client_does_not_raise_on_network_error(config):
     # No exception raised — SDK is silent on transport failures
 
 
-def test_client_drops_events_when_queue_full(config):
+def test_client_reports_whether_it_queued_the_event(config: SDKConfig, mock_ingest: MockIngest) -> None:
     client = WatchdockClient(config)
-    # Fill the queue beyond maxsize
-    for _ in range(200):
-        client.capture({"exception": {"type": "X"}})
-    # Should not raise
+    queued_results: list[bool] = []
+
+    mock_ingest.fill_queue(lambda: queued_results.append(client.capture({"exception": {"type": "X"}})))
+    is_queued_when_full = client.capture({"exception": {"type": "X"}})
+    mock_ingest.released.set()
     client.close()
+
+    assert all(queued_results)
+    assert is_queued_when_full is False
