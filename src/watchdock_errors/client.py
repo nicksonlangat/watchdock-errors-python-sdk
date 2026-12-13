@@ -40,13 +40,15 @@ class WatchdockClient:
         """
         self._start_transport()
 
-    def capture(self, event: dict) -> None:
-        """Enqueue an event for asynchronous delivery. Never blocks or raises."""
+    def capture(self, event: dict) -> bool:
+        """Enqueue an event for asynchronous delivery. Never blocks or raises; False when dropped."""
         try:
             self._queue.put_nowait(event)
-            logger.debug("watchdock_errors: event enqueued (queue size ~%d)", self._queue.qsize())
         except queue.Full:
             logger.warning("watchdock_errors: event queue full — dropping event")
+            return False
+        logger.debug("watchdock_errors: event enqueued (queue size ~%d)", self._queue.qsize())
+        return True
 
     def flush(self, timeout: float = 2.0) -> None:
         """Block until the queue is drained or timeout expires."""

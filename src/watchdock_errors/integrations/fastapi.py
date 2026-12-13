@@ -33,7 +33,7 @@ class WatchdockASGIMiddleware:
         try:
             await self.app(scope, receive, send)
         except Exception as exc:
-            watchdock_errors.capture_exception(exc, request_context=_build_request_context(scope))
+            watchdock_errors.capture_unhandled_exception(exc, request_context=_build_request_context(scope))
             raise
 
 

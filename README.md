@@ -88,6 +88,13 @@ except Exception:
 # Capture a specific exception
 watchdock_errors.capture_exception(exc)
 
+# Capture, then re-raise: reported once, the Django/FastAPI integration skips it
+try:
+    send_reminder()
+except URLError as error:
+    watchdock_errors.capture_exception(error)
+    raise
+
 # Capture a message
 watchdock_errors.capture_message("Stripe webhook signature invalid")
 

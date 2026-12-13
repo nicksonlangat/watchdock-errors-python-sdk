@@ -37,7 +37,7 @@ class DjangoErrorMiddleware:
         return self.get_response(request)
 
     def process_exception(self, request: HttpRequest, exception: Exception) -> None:
-        watchdock_errors.capture_exception(exception, request_context=_build_request_context(request))
+        watchdock_errors.capture_unhandled_exception(exception, request_context=_build_request_context(request))
         return None
 
 

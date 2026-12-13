@@ -41,6 +41,8 @@ logger = logging.getLogger("watchdock_errors")
 # Gives the app a moment to finish starting before the first network call.
 INIT_PING_DELAY_SECONDS = 5
 
+_CAPTURED_MARKER_ATTRIBUTE = "_watchdock_captured"
+
 
 def init(
     api_key: str,
@@ -98,6 +100,9 @@ def capture_exception(
     ``trace_id`` correlates this event with the originating nginx request
     (e.g. ``X-Request-Id``) and takes priority over any value auto-extracted
     from ``request_context``'s headers if both are present.
+
+    Capturing and then re-raising is reported once: the Django and FastAPI
+    integrations skip an exception that app code already captured.
     """
     if _client is None or _config is None:
         return
@@ -109,14 +114,9 @@ def capture_exception(
     if exc is None:
         return
 
-    from .event import build_event
-
-    event = build_event(exc, _config, request_context=request_context, trace_id=trace_id)
-    if event is not None:
-        logger.info("watchdock_errors: capturing exception — %s: %s", type(exc).__name__, exc)
-        _client.capture(event)
-    else:
-        logger.debug("watchdock_errors: event dropped by before_send hook")
+    # Marked so the Django/FastAPI integration skips it if the app re-raises it.
+    if _send_exception(exc, request_context=request_context, trace_id=trace_id):
+        _mark_captured(exc)
 
 
 def capture_message(
@@ -137,9 +137,7 @@ def capture_message(
 
     from .event import build_event
 
-    event = build_event(
-        None, _config, message=message, level=level, request_context=request_context, trace_id=trace_id
-    )
+    event = build_event(None, _config, message=message, level=level, request_context=request_context, trace_id=trace_id)
     if event is not None:
         logger.info("watchdock_errors: capturing message — %s", message)
         _client.capture(event)
@@ -167,6 +165,47 @@ def close() -> None:
         _client.close()
     _client = None
     _config = None
+
+
+def capture_unhandled_exception(exception: BaseException, *, request_context: dict | None = None) -> None:
+    """Report an exception that reached a framework integration, unless app code already captured it.
+
+    For integrations only. The marker is consumed here and never set, so an exception object
+    raised again later (a module-level singleton, a shared future) still reports next time.
+    """
+    if _client is None or _config is None:
+        return
+
+    if _consume_captured_marker(exception):
+        logger.debug("watchdock_errors: skipping %s, already captured by app code", type(exception).__name__)
+        return
+
+    _send_exception(exception, request_context=request_context, trace_id=None)
+
+
+def _send_exception(exception: BaseException, *, request_context: dict | None, trace_id: str | None) -> bool:
+    if _client is None or _config is None:
+        return False
+
+    from .event import build_event
+
+    event = build_event(exception, _config, request_context=request_context, trace_id=trace_id)
+    if event is None:
+        logger.debug("watchdock_errors: event dropped by before_send hook")
+        return False
+
+    logger.info("watchdock_errors: capturing exception — %s: %s", type(exception).__name__, exception)
+    return _client.capture(event)
+
+
+# Read and written through __dict__ so an exception class with a custom __getattr__ or
+# __setattr__ cannot make capture raise into the app's except block.
+def _mark_captured(exception: BaseException) -> None:
+    exception.__dict__[_CAPTURED_MARKER_ATTRIBUTE] = True
+
+
+def _consume_captured_marker(exception: BaseException) -> bool:
+    return exception.__dict__.pop(_CAPTURED_MARKER_ATTRIBUTE, False) is True
 
 
 def _send_init_ping(config: SDKConfig) -> None:
